@@ -1,7 +1,7 @@
 import sys
 
 import requests
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, NavigableString
 from pathlib import Path
 
 URL = "https://agritech.tnau.ac.in/expert_system/paddy/Schemes.html"
@@ -46,10 +46,10 @@ def find_header(grid):
     """Find the row that holds the column names."""
     for i, row in enumerate(grid):
         text = " ".join(row).lower()
-        if len(set(row)) > 1 and "scheme" in text and ("eligib" in text or "objective" in text):
+        is_short = all(len(cell) < 60 for cell in row)
+        if is_short and len(set(row)) > 1 and "scheme" in text and ("eligib" in text or "objective" in text):
             return i
     return None
-
 
 def table_to_markdown(grid):
     header_index = find_header(grid)
@@ -70,6 +70,7 @@ def table_to_markdown(grid):
 
     # Keep any title rows above the column names
     lines = [f"## {' '.join(dict.fromkeys(r))}" for r in grid[:header_index] if any(r)]
+    lines.append(" | ".join(dict.fromkeys(h for h in headers if h)))
     previous_name = None
 
     for row in grid[header_index + 1:]:
@@ -95,37 +96,51 @@ def table_to_markdown(grid):
     return lines
 
 
+BLOCKS = {"p", "li", "ul", "ol", "div", "table", "tr", "td", "th", "br",
+          "center", "blockquote", "h1", "h2", "h3", "h4", "h5", "h6"}
+
+
+def flush(lines, buffer, prefix=""):
+    """Write the collected text as one line."""
+    text = " ".join("".join(buffer).split())
+    if text:
+        lines.append(prefix + text)
+    buffer.clear()
+
+
+def walk(node, lines, buffer):
+    """Go through the page in order so no text is skipped."""
+    for child in node.children:
+        if isinstance(child, NavigableString):
+            if type(child) is NavigableString:  # ignore comments
+                buffer.append(str(child))
+        elif child.name == "table" and not child.find("table"):
+            flush(lines, buffer)
+            lines.append("")
+            lines.extend(table_to_markdown(table_to_grid(child)))
+            lines.append("")
+        elif child.name in BLOCKS:
+            flush(lines, buffer)
+            walk(child, lines, buffer)
+            is_heading = child.name in ("h1", "h2", "h3", "h4", "h5", "h6")
+            flush(lines, buffer, "## " if is_heading else "")
+        else:
+            walk(child, lines, buffer)
+
+
 def main():
     soup = BeautifulSoup(load_html(), "html.parser")
-    for tag in soup(["script", "style"]):
+    for tag in soup(["script", "style", "title"]):
         tag.decompose()
 
     lines = ["# Tamil Nadu Paddy Schemes", f"Source: {URL}"]
-    count = 0
-    for el in soup.find_all(["h1", "h2", "h3", "h4", "p", "li", "table"]):
-        if el.name == "table":
-            if el.find("table"):
-                continue
-            lines.append("")
-            lines.extend(table_to_markdown(table_to_grid(el)))
-            count += 1
-        elif el.find_parent("table"):
-            continue
-        else:
-            text = clean(el)
-            if not text:
-                continue
-            if el.name in ("h1", "h2", "h3", "h4"):
-                lines.append(f"\n## {text}")
-            elif el.name == "li":
-                lines.append(f"- {text}")
-            else:
-                lines.append(text)
+    buffer = []
+    walk(soup, lines, buffer)
+    flush(lines, buffer)
 
     with open(OUTPUT, "w", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
-    print(f"Tables converted: {count}")
-    print(f"Saved to {OUTPUT}")
+    print(f"Saved {len(lines)} lines to {OUTPUT}")
 
 
 if __name__ == "__main__":
